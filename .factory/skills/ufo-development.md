@@ -35,7 +35,7 @@ Stage 6 runs with stripped secret environment variables and zero live LLM calls 
 
 Run these commands from the repository root (`workingDirectory: "."`):
 
-1. **Bootstrap frontend dependencies (only when `galaxy/webui/frontend/**` changes and `node_modules` is absent):**
+1. **Bootstrap frontend dependencies (when `galaxy/webui/frontend/**` changes):**
    ```powershell
    npm --prefix galaxy/webui/frontend ci --no-audit --no-fund
    ```

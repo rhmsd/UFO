@@ -78,10 +78,9 @@ stage6:
       workingDirectory: "."
       runWhenChanged:
         - "galaxy/webui/frontend/**"
-      skipIfPathExists: galaxy/webui/frontend/node_modules/vite/package.json
       required: true
       timeoutSeconds: 300
-      description: Install Galaxy WebUI frontend npm dependencies from lockfile when node_modules is missing.
+      description: Install Galaxy WebUI frontend npm dependencies from lockfile when frontend files change.
   validationCommands:
     - id: py-compile
       phase: Build

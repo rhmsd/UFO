@@ -71,3 +71,8 @@ ufo/config/config_llm.yaml
 !config/*/device.yaml
 !config/*/network.yaml
 node_modules
+
+# Ignore Python test and static-analysis caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/

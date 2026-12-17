@@ -1,0 +1,181 @@
+apiVersion: factory.dotnet/v1
+kind: TargetGoalCatalog
+
+metadata:
+  targetSlug: rhmsd/UFO
+  defaultWorkflowPreset: ufo-feature-slice
+  defaultBudget:
+    maxSlicesPerDay: 2
+    maxOpenPrs: 2
+    maxCostUsdPerDay: 20.0
+    maxRevisionRoundsPerSlice: 2
+    requireHumanMergeApproval: true
+    allowLivePaidChecks: false
+
+goals:
+  - id: security-trust-boundary-hardening
+    title: Security & Trust-Boundary Hardening
+    status: Active
+    priority: 1
+    workflowPreset: ufo-bugfix
+    evalSuitePath: evals/targets/ufo-golden-v1.json
+    problemStatement: >
+      Harden UFO's remote and local trust boundaries across AIP/WebSocket servers, MCP command and
+      file-access servers, outbound HTTP/WebSocket URL fetching, AppAgent sensitive-action gates,
+      and Galaxy WebUI credential handling so untrusted peers, redirected endpoints, or crafted
+      inputs cannot escalate privileges, escape directories, inject commands, or disclose secrets.
+    referenceDocs:
+      - README.md
+      - SECURITY.md
+      - galaxy/README.md
+      - galaxy/webui/README.md
+      - ufo/README.md
+      - .factory/skills/ufo-development.md
+    nonGoals:
+      - Do not weaken or bypass existing connection-bound role checks, SSRF IP pinning, MCP allowlists, or CONFIRM gates.
+      - Do not commit API keys, secrets, or local config/*/agents.yaml, config/*/agent.yaml, or ufo/config/config*.yaml files.
+      - Do not execute live paid LLM calls or connect to external non-loopback endpoints during automated verification.
+      - Do not change protected files (.factory/factory.yaml, .github/**, LICENSE, SECURITY.md) autonomously.
+    acceptanceCriteria:
+      - All AIP/WebSocket handlers authorize messages strictly from connection-bound client_id and ClientType and enforce session ownership without cross-client response leakage.
+      - All MCP servers and automator file/shell helpers fail closed on unknown commands, disallowed flags, shell metacharacters, and directory traversal paths.
+      - All outbound HTTP and WebSocket connectors validate resolved addresses and preserve IP pinning across redirects.
+      - Galaxy WebUI requires explicit or environment-provided API keys and never emits credentials to stdout, stderr, logs, HTML, or frontend bundles.
+      - Every hardening fix ships with deterministic offline regression tests passing under pytest-security-ws, pytest-security-core, and pytest-webui.
+    targetSlices:
+      - id: aip-ws-auth-and-session-boundary-audit
+        title: Audit and harden AIP/WebSocket authentication, role binding, and session isolation
+        workflowPreset: ufo-bugfix
+        dependsOn: []
+        description: >
+          Audit ufo/server/ws/handler.py, ufo/server/services/client_connection_manager.py,
+          ufo/server/services/session_manager.py, and aip/endpoints for remaining role-spoofing,
+          cross-client message routing, or session-reuse gaps. Add offline regression tests under
+          tests/security/ without polluting global sys.modules for other test suites.
+      - id: mcp-command-and-path-boundary-hardening
+        title: Audit and harden MCP server command policies, authentication, and path confinement
+        workflowPreset: ufo-bugfix
+        dependsOn:
+          - aip-ws-auth-and-session-boundary-audit
+        description: >
+          Review local and HTTP MCP servers under ufo/client/mcp/ and path validators under
+          ufo/automator/ for consistent API-key enforcement, fail-closed argument policies, and
+          canonical path confinement. Extend offline security tests covering bypass edge cases.
+      - id: ssrf-and-webui-credential-hygiene
+        title: Verify SSRF redirect IP pinning and Galaxy WebUI credential isolation
+        workflowPreset: ufo-bugfix
+        dependsOn:
+          - mcp-command-and-path-boundary-hardening
+        description: >
+          Audit galaxy/webui/security, galaxy/webui/server.py, aip/transport/websocket.py, and
+          ufo/utils/url_security.py to confirm redirect IP pinning, strict WebSocket scheme checks,
+          and zero credential leakage in logs, responses, or frontend config. Extend offline tests
+          in tests/test_server_url_ssrf.py, tests/test_url_security.py, and
+          tests/galaxy/webui/test_server_credentials.py.
+
+  - id: offline-test-and-ci-hygiene
+    title: Offline Test & CI Hygiene
+    status: Active
+    priority: 2
+    workflowPreset: ufo-feature-slice
+    evalSuitePath: evals/targets/ufo-golden-v1.json
+    problemStatement: >
+      Make UFO's offline Python and WebUI test suites deterministic, isolated, and cleanly
+      categorized so Stage 6 worktrees and future CI workflows can verify changes quickly without
+      live LLM keys, interactive Windows desktop windows, stale import errors, or cross-test
+      sys.modules pollution.
+    referenceDocs:
+      - pytest.ini
+      - README.md
+      - galaxy/webui/README.md
+      - documents/docs/project_directory_structure.md
+      - .factory/skills/ufo-development.md
+    nonGoals:
+      - Do not introduce tests that require live OpenAI, Azure OpenAI, Anthropic, or external network access in default offline suites.
+      - Do not require interactive GUI desktop focus for unit, security, AIP, config, or WebUI backend checks.
+      - Do not overwrite tracked galaxy/webui/frontend/dist assets during automated test or typecheck commands.
+    acceptanceCriteria:
+      - Security tests in tests/security/ isolate sys.modules stubs inside scoped fixtures so security and full-import suites pass together in a single pytest invocation.
+      - Drifted unit, config, and WebUI backend test files are repaired or explicitly marked with live_llm or windows_gui markers so default offline collection passes cleanly.
+      - Galaxy WebUI frontend gains a checked-in ESLint configuration so npm run lint succeeds offline alongside tsc --noEmit.
+      - An offline GitHub Actions CI workflow specification is prepared for human review to run compileall, offline pytest suites, and frontend typecheck/lint on pull requests.
+    targetSlices:
+      - id: isolate-security-test-module-stubs
+        title: Scope sys.modules stubs in tests/security so security suites run together cleanly
+        workflowPreset: ufo-feature-slice
+        dependsOn: []
+        description: >
+          Refactor module-level sys.modules stubs in tests/security/test_ws_role_spoof.py and
+          tests/security/test_ws_shared_handler_isolation.py to use monkeypatch or scoped setup/teardown
+          so pytest can collect and run tests/security alongside tests/test_server_url_ssrf.py and
+          tests/test_app_agent_confirmation.py in one process.
+      - id: repair-drifted-unit-config-webui-tests
+        title: Repair or mark drifted tests in tests/unit, tests/config, and tests/galaxy/webui
+        workflowPreset: ufo-feature-slice
+        dependsOn:
+          - isolate-security-test-module-stubs
+        description: >
+          Update stale imports and mock expectations in tests/unit/, tests/config/test_config_loader.py,
+          tests/config/test_galaxy_config.py, tests/galaxy/webui/test_websocket_server.py, and
+          tests/galaxy/webui/test_webui_stop_integration.py, and tag any live-LLM or GUI-only tests
+          with pytest.mark.live_llm or pytest.mark.windows_gui.
+      - id: webui-eslint-config-and-offline-ci-proposal
+        title: Add Galaxy WebUI ESLint config and prepare offline CI test workflow
+        workflowPreset: ufo-feature-slice
+        dependsOn:
+          - repair-drifted-unit-config-webui-tests
+        description: >
+          Add a minimal ESLint configuration in galaxy/webui/frontend so npm --prefix galaxy/webui/frontend
+          run lint passes with zero warnings offline, and document a ready-to-adopt GitHub Actions
+          offline validation workflow under documents/docs/ (keeping .github/** human-approved).
+
+  - id: galaxy-dag-orchestration-and-webui
+    title: Galaxy DAG Orchestration & WebUI Feature Slices
+    status: Active
+    priority: 3
+    workflowPreset: ufo-feature-slice
+    evalSuitePath: evals/targets/ufo-golden-v1.json
+    problemStatement: >
+      Improve reliability, observability, and operator usability across UFO3 Galaxy's TaskConstellation
+      DAG orchestrator, AIP transport resilience layer, and React Galaxy WebUI while keeping all
+      changes verifiable through deterministic offline tests and TypeScript typechecking.
+    referenceDocs:
+      - galaxy/README.md
+      - galaxy/webui/README.md
+      - galaxy/webui/frontend/README.md
+      - documents/docs/project_directory_structure.md
+      - .factory/skills/ufo-development.md
+    nonGoals:
+      - Do not break backward compatibility with UFO2 standalone Windows Device Agent workflows.
+      - Do not couple Galaxy WebUI frontend components to live LLM providers or embed API keys in VITE_ variables.
+      - Do not introduce unverified runtime dependencies outside requirements.txt or galaxy/webui/frontend/package-lock.json without explicit justification.
+    acceptanceCriteria:
+      - TaskConstellation DAG edits, cancellation, and concurrency locks preserve acyclic invariants and pass deterministic async unit tests.
+      - AIP transport reconnect, heartbeat, and error-handling improvements pass tests/aip offline without flaky sleeps or external sockets.
+      - Galaxy WebUI frontend enhancements pass tsc --noEmit cleanly without dirtying tracked dist/ files unless an intentional release bundle update is requested.
+    targetSlices:
+      - id: constellation-orchestrator-cancellation-and-locking
+        title: Harden TaskConstellation DAG cancellation, locking, and observer event consistency
+        workflowPreset: ufo-feature-slice
+        dependsOn: []
+        description: >
+          Audit galaxy/constellation/orchestrator/ and galaxy/session/observers/ for deterministic
+          cancellation propagation, lock release on task failure, and observer event ordering, backed
+          by fast offline async unit tests.
+      - id: aip-resilience-heartbeat-and-reconnect
+        title: Improve AIP transport reconnect backoff, heartbeat telemetry, and error reporting
+        workflowPreset: ufo-feature-slice
+        dependsOn:
+          - constellation-orchestrator-cancellation-and-locking
+        description: >
+          Harden aip/resilience/ and aip/transport/ reconnect state transitions and structured error
+          diagnostics while preserving SSRF IP pinning, verified by tests/aip/.
+      - id: galaxy-webui-dag-and-device-ux
+        title: Enhance Galaxy WebUI DAG inspection, task status visibility, and error states
+        workflowPreset: ufo-feature-slice
+        dependsOn:
+          - aip-resilience-heartbeat-and-reconnect
+        description: >
+          Improve galaxy/webui/frontend/src/ DAG preview, task detail, and device connection status
+          states using existing React 18, Zustand, ReactFlow, and Tailwind components, verified with
+          tsc --noEmit and offline WebUI backend tests.

@@ -17,8 +17,6 @@ from galaxy.agents.schema import (
 
 def test_optional_fields():
     """Test that created_at and updated_at fields are optional."""
-    print("🧪 Testing optional fields...")
-
     # Test TaskStarSchema with minimal required fields
     minimal_task_data = {
         "task_id": "minimal_task",
@@ -26,16 +24,9 @@ def test_optional_fields():
         "description": "A task with minimal fields",
     }
 
-    try:
-        task_schema = TaskStarSchema(**minimal_task_data)
-        print("✅ TaskStarSchema with minimal fields created successfully")
-        print(f"   - created_at: {task_schema.created_at}")
-        print(f"   - updated_at: {task_schema.updated_at}")
-        assert task_schema.created_at is None
-        assert task_schema.updated_at is None
-    except Exception as e:
-        print(f"❌ Failed to create TaskStarSchema with minimal fields: {e}")
-        return False
+    task_schema = TaskStarSchema(**minimal_task_data)
+    assert task_schema.created_at is None
+    assert task_schema.updated_at is None
 
     # Test TaskStarLineSchema with minimal required fields
     minimal_line_data = {
@@ -44,16 +35,9 @@ def test_optional_fields():
         "to_task_id": "task2",
     }
 
-    try:
-        line_schema = TaskStarLineSchema(**minimal_line_data)
-        print("✅ TaskStarLineSchema with minimal fields created successfully")
-        print(f"   - created_at: {line_schema.created_at}")
-        print(f"   - updated_at: {line_schema.updated_at}")
-        assert line_schema.created_at is None
-        assert line_schema.updated_at is None
-    except Exception as e:
-        print(f"❌ Failed to create TaskStarLineSchema with minimal fields: {e}")
-        return False
+    line_schema = TaskStarLineSchema(**minimal_line_data)
+    assert line_schema.created_at is None
+    assert line_schema.updated_at is None
 
     # Test TaskConstellationSchema with minimal required fields
     minimal_constellation_data = {
@@ -61,62 +45,37 @@ def test_optional_fields():
         "name": "Minimal Constellation",
     }
 
-    try:
-        constellation_schema = TaskConstellationSchema(**minimal_constellation_data)
-        print("✅ TaskConstellationSchema with minimal fields created successfully")
-        print(f"   - created_at: {constellation_schema.created_at}")
-        print(f"   - updated_at: {constellation_schema.updated_at}")
-        assert constellation_schema.created_at is None
-        assert constellation_schema.updated_at is None
-    except Exception as e:
-        print(f"❌ Failed to create TaskConstellationSchema with minimal fields: {e}")
-        return False
-
-    return True
+    constellation_schema = TaskConstellationSchema(**minimal_constellation_data)
+    assert constellation_schema.created_at is None
+    assert constellation_schema.updated_at is None
 
 
 def test_task_description_removed():
     """Test that task_description field has been removed from TaskStarSchema."""
-    print("\n🧪 Testing task_description field removal...")
-
     # Check that task_description is not in the model fields
     task_schema_fields = set(TaskStarSchema.model_fields.keys())
+    assert (
+        "task_description" not in task_schema_fields
+    ), "task_description field still exists in TaskStarSchema"
 
-    if "task_description" in task_schema_fields:
-        print("❌ task_description field still exists in TaskStarSchema")
-        return False
-    else:
-        print("✅ task_description field has been successfully removed")
+    # Creating a schema with task_description should ignore the unknown field
+    task_data = {
+        "task_id": "test_task",
+        "name": "Test Task",
+        "description": "Test description",
+        "task_description": "This should be ignored",
+    }
 
-    # Test creating a schema with task_description should work (it will be ignored)
-    try:
-        task_data = {
-            "task_id": "test_task",
-            "name": "Test Task",
-            "description": "Test description",
-            "task_description": "This should be ignored",  # This should be ignored
-        }
+    task_schema = TaskStarSchema(**task_data)
 
-        task_schema = TaskStarSchema(**task_data)
-
-        # Check that task_description is not accessible
-        if hasattr(task_schema, "task_description"):
-            print("❌ task_description attribute still accessible")
-            return False
-        else:
-            print("✅ task_description attribute not accessible (as expected)")
-
-    except Exception as e:
-        print(f"❌ Unexpected error when testing task_description: {e}")
-        return False
-
-    return True
+    # Check that task_description is not accessible
+    assert not hasattr(
+        task_schema, "task_description"
+    ), "task_description attribute still accessible"
 
 
 def test_backwards_compatibility():
     """Test that the changes don't break backwards compatibility."""
-    print("\n🧪 Testing backwards compatibility...")
-
     # Test with full data including timestamps
     full_task_data = {
         "task_id": "full_task",
@@ -128,36 +87,33 @@ def test_backwards_compatibility():
         "status": "PENDING",
     }
 
-    try:
-        task_schema = TaskStarSchema(**full_task_data)
-        print("✅ TaskStarSchema with timestamps works correctly")
-        assert task_schema.created_at == "2025-09-29T06:44:00.951923+00:00"
-        assert task_schema.updated_at == "2025-09-29T06:44:00.951923+00:00"
-    except Exception as e:
-        print(f"❌ Failed with timestamps: {e}")
-        return False
+    task_schema = TaskStarSchema(**full_task_data)
+    assert task_schema.created_at == "2025-09-29T06:44:00.951923+00:00"
+    assert task_schema.updated_at == "2025-09-29T06:44:00.951923+00:00"
 
     # Test JSON serialization
-    try:
-        json_data = task_schema.model_dump_json()
-        restored_schema = TaskStarSchema.model_validate_json(json_data)
-        print("✅ JSON serialization/deserialization works correctly")
-    except Exception as e:
-        print(f"❌ JSON processing failed: {e}")
-        return False
-
-    return True
+    json_data = task_schema.model_dump_json()
+    restored_schema = TaskStarSchema.model_validate_json(json_data)
+    assert restored_schema == task_schema
 
 
 def main():
     """Run all tests."""
     print("🚀 Testing BaseModel Schema Modifications\n")
 
+    tests = [
+        test_optional_fields,
+        test_task_description_removed,
+        test_backwards_compatibility,
+    ]
     success = True
 
-    success &= test_optional_fields()
-    success &= test_task_description_removed()
-    success &= test_backwards_compatibility()
+    for test in tests:
+        try:
+            test()
+        except Exception as e:
+            print(f"❌ {test.__name__} failed: {e}")
+            success = False
 
     if success:
         print("\n🎉 All tests passed successfully!")

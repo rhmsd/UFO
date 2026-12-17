@@ -96,8 +96,6 @@ def test_tasks_and_dependencies_as_lists():
     assert len(auto_generated_tasks) == 1, "应该有一个自动生成 ID 的任务"
     print(f"   - 自动生成的任务 ID: {auto_generated_tasks[0].task_id}")
 
-    return constellation
-
 
 def test_tasks_and_dependencies_as_dicts():
     """测试使用 Dict 格式的 tasks 和 dependencies（传统格式）"""
@@ -142,8 +140,6 @@ def test_tasks_and_dependencies_as_dicts():
         constellation.dependencies, dict
     ), "Dependencies 应该保持 Dict 格式"
 
-    return constellation
-
 
 def test_mixed_format_compatibility():
     """测试混合格式兼容性"""
@@ -162,6 +158,11 @@ def test_mixed_format_compatibility():
             )
         },
     )
+
+    assert isinstance(constellation1.tasks, dict)
+    assert isinstance(constellation1.dependencies, dict)
+    assert len(constellation1.tasks) == 2
+    assert len(constellation1.dependencies) == 1
 
     print(
         f"✅ 混合格式1创建成功: tasks={type(constellation1.tasks).__name__}, dependencies={type(constellation1.dependencies).__name__}"
@@ -184,11 +185,14 @@ def test_mixed_format_compatibility():
         ],
     )
 
+    assert isinstance(constellation2.tasks, dict)
+    assert isinstance(constellation2.dependencies, dict)
+    assert len(constellation2.tasks) == 1
+    assert len(constellation2.dependencies) == 1
+
     print(
         f"✅ 混合格式2创建成功: tasks={type(constellation2.tasks).__name__}, dependencies={type(constellation2.dependencies).__name__}"
     )
-
-    return constellation1, constellation2
 
 
 def test_conversion_methods():
@@ -234,8 +238,6 @@ def test_conversion_methods():
     assert isinstance(
         data_with_lists["dependencies"], list
     ), "导出的dependencies应该是list"
-
-    return constellation
 
 
 def test_json_serialization():
@@ -285,8 +287,6 @@ def test_json_serialization():
         restored_from_list.dependencies
     ), "依赖数量应该一致"
 
-    return constellation
-
 
 def main():
     """运行所有测试"""
@@ -295,11 +295,11 @@ def main():
 
     try:
         # 运行各项测试
-        constellation1 = test_tasks_and_dependencies_as_lists()
-        constellation2 = test_tasks_and_dependencies_as_dicts()
-        mixed1, mixed2 = test_mixed_format_compatibility()
-        constellation3 = test_conversion_methods()
-        constellation4 = test_json_serialization()
+        test_tasks_and_dependencies_as_lists()
+        test_tasks_and_dependencies_as_dicts()
+        test_mixed_format_compatibility()
+        test_conversion_methods()
+        test_json_serialization()
 
         print("\n" + "=" * 60)
         print("🎉 所有测试通过！")
@@ -311,14 +311,6 @@ def main():
         print("   ✅ 自动 ID 生成在 List 格式中正常工作")
         print("   ✅ 转换方法正确工作")
         print("   ✅ JSON 序列化/反序列化兼容")
-
-        print("\n📊 测试统计:")
-        print(
-            f"   • 创建了 {len([constellation1, constellation2, mixed1, mixed2, constellation3, constellation4])} 个测试星座"
-        )
-        print("   • 验证了 List ↔ Dict 转换")
-        print("   • 测试了混合格式兼容性")
-        print("   • 验证了 JSON 序列化兼容性")
 
     except Exception as e:
         print(f"\n❌ 测试失败: {e}")

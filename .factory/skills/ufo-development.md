@@ -30,6 +30,7 @@ Stage 6 runs with stripped secret environment variables and zero live LLM calls 
 - **Resolve the `inTest` SSE endpoint automatically.** `scripts/run-vm-tests.py` resolves the VM URL in order: `--url`, `UXER_VM_URL`, then `C:\VM\<vm>\endpoint.json` (default `--vm inTest`).
 - **Sync isolated guest workspaces without secrets.** Each run archives the candidate worktree in memory and extracts it to `C:\SF\ufo-work\run-<id>` (cleaned up automatically unless `--keep-remote` is set). The archiver strictly excludes `.git`, `__pycache__`, `.pytest_cache`, `node_modules`, `vectordb`, `documents`, `assets`, and local secret/config files (`config/*/agents.yaml`, `config/*/agent.yaml`, `ufo/config/config.yaml`, `ufo/config/config_llm.yaml`, and `.env*`).
 - **Never depend on live API keys or interactive desktop windows** in unit, security, AIP, config, or WebUI tests. Tag any live or GUI-only tests with `@pytest.mark.live_llm` or `@pytest.mark.windows_gui`.
+- **Use opt-in Control Plane CloudGPT proxy flags only for explicit live LLM checks.** By default, `scripts/run-vm-tests.py` stays 100% offline and zero-secret (`allowLivePaidChecks: false`): it never reads `FACTORY_LLM_PROXY_TOKEN` and never writes `config/ufo/agents.yaml` or `config/galaxy/agent.yaml`. When a human explicitly opts into live agent verification against the host SoftwareFactory Control Plane CloudGPT proxy (e.g. `http://172.23.96.1:5084/api/llm-proxy/v1`), supply `--llm-proxy-url` (or `UFO_LLM_PROXY_URL`), keep the bearer token in the host environment variable named by `--llm-proxy-token-env` (default `FACTORY_LLM_PROXY_TOKEN`, never as a CLI secret), and optionally set `--llm-model` (default `gpt-6-sol-20260922`) and `--llm-proxy-check`. The runner writes temporary, non-tracked guest-only `config/ufo/agents.yaml` and `config/galaxy/agent.yaml` strictly inside `C:\SF\ufo-work\run-<id>` inside `inTest`, redacts the token from all logs and errors, never writes credentials into the host worktree, and deletes the temporary guest configs on exit (even when `--keep-remote` is set).
 - **Keep `sys.modules` stubs scoped.** Legacy security tests in `tests/security/test_ws_role_spoof.py` and `tests/security/test_ws_shared_handler_isolation.py` stub `art`, `ufo.server.services.session_manager`, `ufo.module.dispatcher`, and `ufo.utils` at import time to avoid heavy Windows/LLM imports (`pywinauto`). Because those module-level stubs omit `BasicCommandDispatcher`, `security-ws` (`tests/security`) always runs in its own isolated `pytest` process separate from `security-core`, `aip`, `unit`, and `webui`. For new tests, prefer `monkeypatch.setitem(sys.modules, ...)` or isolated fixtures instead of permanent module-level `sys.modules` writes.
 - **Always pass `-p no:cacheprovider` to `pytest`** (enforced automatically by `scripts/run-vm-tests.py`) so neither the host worktree nor guest runs leave `.pytest_cache/` artifacts.
 - **Do not overwrite tracked frontend `dist/` files.** `galaxy/webui/frontend/dist/` is tracked in Git and no ESLint config exists yet. Use TypeScript `--noEmit` for offline frontend validation.
@@ -80,7 +81,13 @@ Run these commands from the repository root (`workingDirectory: "."`):
     python scripts/run-vm-tests.py --vm inTest --suite security-core -k "ssrf" --skip-venv-setup
     python scripts/run-vm-tests.py --vm inTest --suite all --dry-run
     ```
-11. **Galaxy WebUI frontend typecheck on host (`galaxy/webui/frontend/**`):**
+11. **Opt-in live CloudGPT LLM proxy check inside `inTest` (requires explicit host token env var; never used in default offline Stage 6 runs):**
+    ```powershell
+    # Host environment carries FACTORY_LLM_PROXY_TOKEN (never pass tokens as CLI flags or store Entra credentials in inTest)
+    python scripts/run-vm-tests.py --vm inTest --llm-proxy-url http://172.23.96.1:5084/api/llm-proxy/v1 --llm-proxy-check
+    python scripts/run-vm-tests.py --vm inTest --llm-proxy-url http://172.23.96.1:5084/api/llm-proxy/v1 --llm-model gpt-6-sol-20260922 --llm-proxy-check --paths tests/live/test_smoke.py
+    ```
+12. **Galaxy WebUI frontend typecheck on host (`galaxy/webui/frontend/**`):**
     ```powershell
     node galaxy/webui/frontend/node_modules/typescript/bin/tsc -p galaxy/webui/frontend/tsconfig.json --noEmit
     ```

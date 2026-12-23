@@ -36,7 +36,7 @@ import urllib.parse
 import uuid
 import zipfile
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +47,12 @@ DEFAULT_REMOTE_WORK_ROOT = r"C:\SF\ufo-work"
 DEFAULT_REMOTE_VENV = r"C:\SF\ufo-venv"
 DEFAULT_VM_BOOTSTRAP_PYTHON = r"C:\projects\uxer\.venv\Scripts\python.exe"
 DEFAULT_UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024  # 2 MiB raw bytes per uxer_file call
+
+DEFAULT_LLM_PROXY_TOKEN_ENV = "FACTORY_LLM_PROXY_TOKEN"
+DEFAULT_LLM_MODEL = "gpt-6-sol-20260922"
+GUEST_UFO_AGENTS_CONFIG_REL = "config/ufo/agents.yaml"
+GUEST_GALAXY_AGENT_CONFIG_REL = "config/galaxy/agent.yaml"
+REDACTED_PLACEHOLDER = "<REDACTED>"
 
 VENV_DEPS_STAMP_FILE = ".ufo-deps-hash"
 VENV_SCHEMA_VERSION = "ufo-vm-venv-v1"
@@ -205,6 +211,8 @@ EXCLUDE_SECRET_FILES: frozenset[str] = frozenset({
 })
 
 _SAFE_VM_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_SAFE_ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SAFE_LLM_MODEL_RE = re.compile(r"^[A-Za-z0-9._:/-]+$")
 _SAFE_PYTEST_FILTER_RE = re.compile(r"^[A-Za-z0-9_.\-\[\]():/ ]+$")
 _SAFE_PYTEST_TARGET_RE = re.compile(r"^[A-Za-z0-9_.\-/\\:\[\]]+$")
 _PYTEST_SUMMARY_RE = re.compile(
@@ -233,6 +241,14 @@ class VenvSetupError(VmTestRunnerError):
     """Raised when creating or updating the isolated VM virtualenv fails."""
 
 
+class LlmProxyConfigError(VmTestRunnerError):
+    """Raised when opt-in LLM proxy configuration is invalid or incomplete."""
+
+
+class LlmProxyCheckError(VmTestRunnerError):
+    """Raised when the in-VM LLM proxy reachability/config check fails."""
+
+
 class RemoteTestFailure(VmTestRunnerError):
     """Raised when remote pytest execution fails inside the VM."""
 
@@ -245,7 +261,26 @@ class EndpointResolution:
     sse_url: str
     health_url: str
     source: str
-    api_key: str | None = None
+    api_key: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class LlmProxyConfig:
+    """Opt-in host-side OpenAI-compatible CloudGPT proxy settings for guest runs."""
+
+    base_url: str
+    models_url: str
+    token_env: str
+    token: str = field(repr=False)
+    model: str
+    source: str
+
+    def __str__(self) -> str:
+        return (
+            f"LlmProxyConfig(base_url={self.base_url!r}, model={self.model!r}, "
+            f"token_env={self.token_env!r}, token={REDACTED_PLACEHOLDER!r}, "
+            f"source={self.source!r})"
+        )
 
 
 @dataclass(frozen=True)
@@ -947,9 +982,203 @@ def validate_pytest_target(pytest_target: str) -> str:
     return cleaned.replace("\\", "/")
 
 
+def redact_secret(text: str, secret: str | None) -> str:
+    """Replace any occurrence of secret (raw, JSON-escaped, or URL-encoded) with <REDACTED>."""
+    if not text or not secret:
+        return text
+    redacted = text.replace(secret, REDACTED_PLACEHOLDER)
+    json_escaped = json.dumps(secret)[1:-1]
+    if json_escaped and json_escaped != secret:
+        redacted = redacted.replace(json_escaped, REDACTED_PLACEHOLDER)
+    url_encoded = urllib.parse.quote(secret, safe="")
+    if url_encoded and url_encoded != secret:
+        redacted = redacted.replace(url_encoded, REDACTED_PLACEHOLDER)
+    return redacted
+
+
+def normalize_llm_proxy_url(raw_url: str) -> str:
+    """Normalize and validate an HTTP(S) OpenAI-compatible LLM proxy base URL."""
+    url = raw_url.strip()
+    if not url:
+        raise LlmProxyConfigError("LLM proxy URL is empty.")
+    if any(ch in url for ch in ("\r", "\n", "\x00")):
+        raise LlmProxyConfigError("LLM proxy URL contains illegal control characters.")
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise LlmProxyConfigError(
+            f"Invalid LLM proxy URL '{raw_url}': expected http(s)://<host>:<port>/api/llm-proxy/v1"
+        )
+    if parsed.username or parsed.password:
+        raise LlmProxyConfigError(
+            "LLM proxy URL must not embed credentials; pass the bearer token via --llm-proxy-token-env."
+        )
+    path = parsed.path.rstrip("/")
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, "", ""))
+
+
+def resolve_llm_proxy_config(
+    cli_proxy_url: str | None = None,
+    token_env: str = DEFAULT_LLM_PROXY_TOKEN_ENV,
+    model: str = DEFAULT_LLM_MODEL,
+    require_proxy: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> LlmProxyConfig | None:
+    """Resolve strictly opt-in LLM proxy settings without reading tokens in offline mode.
+
+    Returns None when neither --llm-proxy-url nor UFO_LLM_PROXY_URL is set (and
+    require_proxy is False), ensuring default offline runs never read secret
+    environment variables or write guest proxy configs.
+    """
+    env_map = os.environ if env is None else env
+
+    raw_url: str | None = None
+    source: str | None = None
+    if cli_proxy_url and cli_proxy_url.strip():
+        raw_url = cli_proxy_url.strip()
+        source = "--llm-proxy-url"
+    else:
+        env_url = env_map.get("UFO_LLM_PROXY_URL", "").strip()
+        if env_url:
+            raw_url = env_url
+            source = "env:UFO_LLM_PROXY_URL"
+
+    if not raw_url:
+        if require_proxy:
+            raise LlmProxyConfigError(
+                "--llm-proxy-check requires --llm-proxy-url or UFO_LLM_PROXY_URL "
+                "(e.g. http://172.23.96.1:5084/api/llm-proxy/v1)."
+            )
+        return None
+
+    base_url = normalize_llm_proxy_url(raw_url)
+
+    env_var_name = (token_env or "").strip()
+    if not env_var_name or not _SAFE_ENV_VAR_RE.match(env_var_name):
+        raise LlmProxyConfigError(
+            f"Invalid --llm-proxy-token-env name {token_env!r}: "
+            "expected a valid environment variable identifier (e.g. FACTORY_LLM_PROXY_TOKEN)."
+        )
+
+    token = env_map.get(env_var_name, "").strip()
+    if not token:
+        raise LlmProxyConfigError(
+            f"LLM proxy token environment variable '{env_var_name}' is not set or empty. "
+            f"Set {env_var_name} in the host environment instead of passing secrets on the CLI."
+        )
+    if any(ch in token for ch in ("\r", "\n", "\x00")):
+        raise LlmProxyConfigError(
+            f"LLM proxy token in environment variable '{env_var_name}' contains illegal control characters."
+        )
+
+    cleaned_model = (model or "").strip()
+    if not cleaned_model or not _SAFE_LLM_MODEL_RE.match(cleaned_model):
+        raise LlmProxyConfigError(
+            f"Invalid --llm-model value {model!r}: use alphanumerics and . _ : / - only."
+        )
+
+    assert source is not None
+    return LlmProxyConfig(
+        base_url=base_url,
+        models_url=f"{base_url}/models",
+        token_env=env_var_name,
+        token=token,
+        model=cleaned_model,
+        source=source,
+    )
+
+
+def _yaml_quote(value: str) -> str:
+    """Safely encode a string as a YAML 1.2 double-quoted scalar using stdlib json."""
+    return json.dumps(value, ensure_ascii=False)
+
+
+def render_ufo_agents_yaml(proxy: LlmProxyConfig) -> str:
+    """Render a temporary guest-only config/ufo/agents.yaml pointing at the LLM proxy."""
+    api_base = _yaml_quote(proxy.base_url)
+    api_key = _yaml_quote(proxy.token)
+    api_model = _yaml_quote(proxy.model)
+    return "\n".join(
+        [
+            "# Temporary guest-only UFO agent configuration generated by scripts/run-vm-tests.py.",
+            "# Never commit or persist outside the isolated VM workspace.",
+            "",
+            "HOST_AGENT:",
+            "  VISUAL_MODE: True",
+            "  REASONING_MODEL: False",
+            '  API_TYPE: "openai"',
+            f"  API_BASE: {api_base}",
+            f"  API_KEY: {api_key}",
+            f"  API_MODEL: {api_model}",
+            '  PROMPT: "ufo/prompts/share/base/host_agent.yaml"',
+            '  EXAMPLE_PROMPT: "ufo/prompts/examples/{mode}/host_agent_example.yaml"',
+            "",
+            "APP_AGENT:",
+            "  VISUAL_MODE: True",
+            "  REASONING_MODEL: False",
+            '  API_TYPE: "openai"',
+            f"  API_BASE: {api_base}",
+            f"  API_KEY: {api_key}",
+            f"  API_MODEL: {api_model}",
+            '  PROMPT: "ufo/prompts/share/base/app_agent.yaml"',
+            '  EXAMPLE_PROMPT: "ufo/prompts/examples/{mode}/app_agent_example.yaml"',
+            '  EXAMPLE_PROMPT_AS: "ufo/prompts/examples/{mode}/app_agent_example_as.yaml"',
+            "",
+            "BACKUP_AGENT:",
+            "  VISUAL_MODE: True",
+            '  API_TYPE: "openai"',
+            f"  API_BASE: {api_base}",
+            f"  API_KEY: {api_key}",
+            f"  API_MODEL: {api_model}",
+            "",
+            "EVALUATION_AGENT:",
+            "  VISUAL_MODE: True",
+            "  REASONING_MODEL: False",
+            '  API_TYPE: "openai"',
+            f"  API_BASE: {api_base}",
+            f"  API_KEY: {api_key}",
+            f"  API_MODEL: {api_model}",
+            "",
+            "OPERATOR:",
+            "  VISUAL_MODE: True",
+            "  REASONING_MODEL: False",
+            '  API_TYPE: "openai"',
+            f"  API_BASE: {api_base}",
+            f"  API_KEY: {api_key}",
+            f"  API_MODEL: {api_model}",
+            "",
+        ]
+    )
+
+
+def render_galaxy_agent_yaml(proxy: LlmProxyConfig) -> str:
+    """Render a temporary guest-only config/galaxy/agent.yaml pointing at the LLM proxy."""
+    api_base = _yaml_quote(proxy.base_url)
+    api_key = _yaml_quote(proxy.token)
+    api_model = _yaml_quote(proxy.model)
+    return "\n".join(
+        [
+            "# Temporary guest-only Galaxy Constellation agent configuration generated by scripts/run-vm-tests.py.",
+            "# Never commit or persist outside the isolated VM workspace.",
+            "",
+            "CONSTELLATION_AGENT:",
+            "  REASONING_MODEL: False",
+            '  API_TYPE: "openai"',
+            f"  API_BASE: {api_base}",
+            f"  API_KEY: {api_key}",
+            f"  API_MODEL: {api_model}",
+            '  CONSTELLATION_CREATION_PROMPT: "galaxy/prompts/constellation/share/constellation_creation.yaml"',
+            '  CONSTELLATION_EDITING_PROMPT: "galaxy/prompts/constellation/share/constellation_editing.yaml"',
+            '  CONSTELLATION_CREATION_EXAMPLE_PROMPT: "galaxy/prompts/constellation/examples/constellation_creation_example.yaml"',
+            '  CONSTELLATION_EDITING_EXAMPLE_PROMPT: "galaxy/prompts/constellation/examples/constellation_editing_example.yaml"',
+            "",
+        ]
+    )
+
+
 def resolve_suite_plan(
     suite: str | None = None,
     paths: Sequence[str] | None = None,
+    llm_proxy_check: bool = False,
 ) -> list[SuiteInvocation]:
     """Resolve CLI --suite / --paths options into isolated pytest invocations."""
     if suite is not None and paths:
@@ -958,6 +1187,10 @@ def resolve_suite_plan(
     if paths:
         validated = tuple(validate_pytest_target(p) for p in paths)
         return [SuiteInvocation(name="paths", targets=validated)]
+
+    if suite is None and llm_proxy_check:
+        # Standalone --llm-proxy-check runs reachability + guest config verification only.
+        return []
 
     selected = suite or "all"
     if selected == "all":
@@ -1182,6 +1415,219 @@ def extract_zip_on_vm(
         )
 
 
+def write_guest_proxy_configs(
+    client: McpSseClient,
+    run_dir: str,
+    proxy: LlmProxyConfig,
+    timeout: float = 30.0,
+) -> list[str]:
+    """Write temporary guest-only UFO and Galaxy agent configs inside the VM workspace.
+
+    Writes exclusively via uxer_file(action='write') inside run_dir so credentials
+    never touch the host worktree and never appear on a Windows command line.
+    """
+    files = [
+        (
+            f"{run_dir}\\{GUEST_UFO_AGENTS_CONFIG_REL.replace('/', '\\')}",
+            render_ufo_agents_yaml(proxy),
+        ),
+        (
+            f"{run_dir}\\{GUEST_GALAXY_AGENT_CONFIG_REL.replace('/', '\\')}",
+            render_galaxy_agent_yaml(proxy),
+        ),
+    ]
+    written_paths: list[str] = []
+    for remote_path, content in files:
+        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+        try:
+            res = client.call_tool(
+                "uxer_file",
+                {
+                    "action": "write",
+                    "path": remote_path,
+                    "data_base64": encoded,
+                    "append": False,
+                },
+                timeout=timeout,
+            )
+            payload = extract_tool_json(res, "uxer_file")
+        except Exception as exc:
+            raise LlmProxyCheckError(
+                redact_secret(
+                    f"Failed to write temporary guest proxy config '{remote_path}': {exc}",
+                    proxy.token,
+                )
+            ) from exc
+        if payload.get("status") != "ok":
+            raise LlmProxyCheckError(
+                redact_secret(
+                    f"Failed to write temporary guest proxy config '{remote_path}': {payload!r}",
+                    proxy.token,
+                )
+            )
+        written_paths.append(remote_path)
+    return written_paths
+
+
+def verify_remote_llm_proxy(
+    client: McpSseClient,
+    run_dir: str,
+    proxy: LlmProxyConfig,
+    python_exe: str,
+    api_key: str | None = None,
+    timeout: float = 30.0,
+) -> dict[str, Any]:
+    """Verify inside the VM that guest proxy configs parse cleanly and <proxy>/models responds 200."""
+    ufo_cfg_path = f"{run_dir}\\{GUEST_UFO_AGENTS_CONFIG_REL.replace('/', '\\')}"
+    galaxy_cfg_path = f"{run_dir}\\{GUEST_GALAXY_AGENT_CONFIG_REL.replace('/', '\\')}"
+
+    # Read API_KEY from the guest-only YAML file inside the VM instead of passing
+    # the bearer token through cmd.exe arguments.
+    py_script = (
+        "import json, os, re, sys, urllib.error, urllib.request\n"
+        f"ufo_cfg_path = {ufo_cfg_path!r}\n"
+        f"galaxy_cfg_path = {galaxy_cfg_path!r}\n"
+        f"expected_base = {proxy.base_url!r}\n"
+        f"expected_model = {proxy.model!r}\n"
+        f"models_url = {proxy.models_url!r}\n"
+        f"req_timeout = {float(timeout)!r}\n"
+        "def load_cfg(path):\n"
+        "    if not os.path.isfile(path):\n"
+        "        raise RuntimeError(f'Missing temporary guest config: {path}')\n"
+        "    raw = open(path, 'r', encoding='utf-8').read()\n"
+        "    try:\n"
+        "        import yaml\n"
+        "        data = yaml.safe_load(raw)\n"
+        "        if not isinstance(data, dict):\n"
+        "            raise RuntimeError(f'Invalid YAML mapping in {path}')\n"
+        "        return data\n"
+        "    except ModuleNotFoundError:\n"
+        "        # Fallback parser when PyYAML is not in the helper interpreter.\n"
+        "        sections = {}\n"
+        "        cur = None\n"
+        "        for line in raw.splitlines():\n"
+        "            if not line.strip() or line.lstrip().startswith('#'):\n"
+        "                continue\n"
+        "            if not line.startswith(' ') and line.endswith(':'):\n"
+        "                cur = line[:-1].strip()\n"
+        "                sections[cur] = {}\n"
+        "            elif cur is not None and ':' in line:\n"
+        "                k, _, v = line.strip().partition(':')\n"
+        "                v = v.strip()\n"
+        "                if v.startswith('\"') and v.endswith('\"'):\n"
+        "                    v = json.loads(v)\n"
+        "                sections[cur][k.strip()] = v\n"
+        "        return sections\n"
+        "ufo_cfg = load_cfg(ufo_cfg_path)\n"
+        "galaxy_cfg = load_cfg(galaxy_cfg_path)\n"
+        "for sec in ('HOST_AGENT', 'APP_AGENT', 'BACKUP_AGENT', 'EVALUATION_AGENT'):\n"
+        "    entry = ufo_cfg.get(sec) or {}\n"
+        "    if entry.get('API_TYPE') != 'openai' or entry.get('API_BASE') != expected_base or entry.get('API_MODEL') != expected_model or not entry.get('API_KEY'):\n"
+        "        raise RuntimeError(f'Guest UFO config validation failed for {sec}')\n"
+        "g_entry = galaxy_cfg.get('CONSTELLATION_AGENT') or {}\n"
+        "if g_entry.get('API_TYPE') != 'openai' or g_entry.get('API_BASE') != expected_base or g_entry.get('API_MODEL') != expected_model or not g_entry.get('API_KEY'):\n"
+        "    raise RuntimeError('Guest Galaxy config validation failed for CONSTELLATION_AGENT')\n"
+        "token = str(ufo_cfg['HOST_AGENT']['API_KEY'])\n"
+        "req = urllib.request.Request(\n"
+        "    models_url,\n"
+        "    headers={'Authorization': f'Bearer {token}', 'Accept': 'application/json'},\n"
+        "    method='GET',\n"
+        ")\n"
+        "try:\n"
+        "    with urllib.request.urlopen(req, timeout=req_timeout) as resp:\n"
+        "        status = getattr(resp, 'status', 200)\n"
+        "        body = resp.read().decode('utf-8', errors='replace')\n"
+        "except urllib.error.HTTPError as exc:\n"
+        "    err_body = exc.read().decode('utf-8', errors='replace')[:300]\n"
+        "    err_body = err_body.replace(token, '<REDACTED>')\n"
+        "    sys.stderr.write(f'HTTP {exc.code} from {models_url}: {err_body}\\n')\n"
+        "    raise SystemExit(1)\n"
+        "except Exception as exc:\n"
+        "    msg = str(exc).replace(token, '<REDACTED>')\n"
+        "    sys.stderr.write(f'Failed to reach {models_url}: {msg}\\n')\n"
+        "    raise SystemExit(1)\n"
+        "if status != 200:\n"
+        "    sys.stderr.write(f'Unexpected HTTP {status} from {models_url}\\n')\n"
+        "    raise SystemExit(1)\n"
+        "try:\n"
+        "    parsed = json.loads(body)\n"
+        "except json.JSONDecodeError as exc:\n"
+        "    sys.stderr.write(f'Invalid JSON from {models_url}: {exc}\\n')\n"
+        "    raise SystemExit(1)\n"
+        "if not isinstance(parsed, dict):\n"
+        "    sys.stderr.write(f'Expected JSON object from {models_url}\\n')\n"
+        "    raise SystemExit(1)\n"
+        "models_data = parsed.get('data') if isinstance(parsed.get('data'), list) else []\n"
+        "model_ids = [m.get('id') for m in models_data if isinstance(m, dict) and isinstance(m.get('id'), str)]\n"
+        "print(json.dumps({\n"
+        "    'status': 'ok',\n"
+        "    'http_status': status,\n"
+        "    'models_url': models_url,\n"
+        "    'model': expected_model,\n"
+        "    'model_count': len(model_ids),\n"
+        "    'configured_model_available': (expected_model in model_ids) if model_ids else None,\n"
+        "}))\n"
+    )
+    cmd = _build_remote_python_exec_command(python_exe, py_script)
+    res = client.call_tool(
+        "uxer_manage",
+        _manage_args({"action": "exec", "command": cmd, "timeout": int(timeout) + 10}, api_key),
+        timeout=timeout + 25.0,
+    )
+    payload = extract_tool_json(res, "uxer_manage")
+    if payload.get("status") != "ok" or payload.get("exit_code") != 0:
+        detail = redact_secret(
+            (payload.get("stderr") or payload.get("stdout") or str(payload))[-1000:],
+            proxy.token,
+        )
+        raise LlmProxyCheckError(
+            f"In-VM LLM proxy check failed for {proxy.models_url} "
+            f"(exit_code={payload.get('exit_code')}): {detail}"
+        )
+
+    stdout = redact_secret((payload.get("stdout") or "").strip(), proxy.token)
+    for line in reversed(stdout.splitlines()):
+        try:
+            parsed = json.loads(line.strip())
+            if isinstance(parsed, dict) and parsed.get("status") == "ok":
+                return parsed
+        except json.JSONDecodeError:
+            continue
+    raise LlmProxyCheckError(
+        f"In-VM LLM proxy check for {proxy.models_url} did not return a valid JSON summary: {stdout[:300]!r}"
+    )
+
+
+def cleanup_guest_proxy_configs(
+    client: McpSseClient,
+    config_paths: Sequence[str],
+    python_exe: str = DEFAULT_VM_BOOTSTRAP_PYTHON,
+    api_key: str | None = None,
+    timeout: float = 30.0,
+) -> None:
+    """Best-effort removal of temporary guest-only proxy config files inside the VM."""
+    if not config_paths:
+        return
+    py_script = (
+        "import os\n"
+        f"for p in {list(config_paths)!r}:\n"
+        "    try:\n"
+        "        if os.path.exists(p):\n"
+        "            os.remove(p)\n"
+        "    except OSError:\n"
+        "        pass\n"
+    )
+    cmd = _build_remote_python_exec_command(python_exe, py_script)
+    try:
+        client.call_tool(
+            "uxer_manage",
+            _manage_args({"action": "exec", "command": cmd, "timeout": int(timeout)}, api_key),
+            timeout=timeout + 10.0,
+        )
+    except Exception:
+        pass
+
+
 def cleanup_remote_paths(
     client: McpSseClient,
     run_dir: str,
@@ -1227,10 +1673,18 @@ def run_vm_test_suites(
     recreate_venv: bool = False,
     keep_remote: bool = False,
     dry_run: bool = False,
+    llm_proxy: LlmProxyConfig | None = None,
+    llm_proxy_check: bool = False,
 ) -> dict[str, Any]:
-    """Run health check, archive sync, VM venv setup, and isolated pytest suites."""
+    """Run health check, archive sync, VM venv setup, optional LLM proxy setup/check, and isolated pytest suites."""
     started = time.monotonic()
     effective_vm_python = vm_python or rf"{vm_venv}\Scripts\python.exe"
+    proxy_token = llm_proxy.token if llm_proxy is not None else None
+
+    if llm_proxy_check and llm_proxy is None:
+        raise LlmProxyConfigError(
+            "--llm-proxy-check requires --llm-proxy-url or UFO_LLM_PROXY_URL."
+        )
 
     run_id = f"run-{uuid.uuid4().hex[:12]}"
     run_dir = f"{vm_work_root}\\{run_id}"
@@ -1263,6 +1717,13 @@ def run_vm_test_suites(
         f"{archive_summary.excluded_count} excluded entries)",
         flush=True,
     )
+    if llm_proxy is not None:
+        print(
+            f"[ufo-vm-tests] Opt-in LLM proxy enabled: base_url={llm_proxy.base_url} "
+            f"model={llm_proxy.model} token_env={llm_proxy.token_env} (redacted) "
+            f"source={llm_proxy.source}",
+            flush=True,
+        )
 
     if dry_run:
         print(
@@ -1271,6 +1732,31 @@ def run_vm_test_suites(
             f"vm_python={effective_vm_python}",
             flush=True,
         )
+        guest_proxy_plan: dict[str, Any] | None = None
+        if llm_proxy is not None:
+            guest_configs = [
+                f"{run_dir}\\{GUEST_UFO_AGENTS_CONFIG_REL.replace('/', '\\')}",
+                f"{run_dir}\\{GUEST_GALAXY_AGENT_CONFIG_REL.replace('/', '\\')}",
+            ]
+            guest_proxy_plan = {
+                "base_url": llm_proxy.base_url,
+                "models_url": llm_proxy.models_url,
+                "model": llm_proxy.model,
+                "token_env": llm_proxy.token_env,
+                "check_models": llm_proxy_check,
+                "guest_config_paths": guest_configs,
+            }
+            print(
+                f"[ufo-vm-tests] DRY-RUN guest proxy configs (temporary, cleaned on exit): "
+                f"{', '.join(guest_configs)}",
+                flush=True,
+            )
+            if llm_proxy_check:
+                print(
+                    f"[ufo-vm-tests] DRY-RUN LLM proxy check: GET {llm_proxy.models_url} "
+                    f"(Bearer from {llm_proxy.token_env}, redacted)",
+                    flush=True,
+                )
         for item in planned_commands:
             print(
                 f"[ufo-vm-tests] DRY-RUN suite '{item['suite']}': {item['command']}",
@@ -1287,6 +1773,7 @@ def run_vm_test_suites(
                 "zip_bytes": archive_summary.zip_bytes_len,
             },
             "venv": {"path": vm_venv, "python": effective_vm_python, "skip_setup": skip_venv_setup},
+            "llm_proxy": guest_proxy_plan,
             "planned_commands": planned_commands,
         }
 
@@ -1302,6 +1789,16 @@ def run_vm_test_suites(
 
     sse_read_timeout = max(venv_timeout, pytest_timeout) + 90.0
     suite_results: list[dict[str, Any]] = []
+    proxy_check_result: dict[str, Any] | None = None
+    planned_guest_proxy_paths = (
+        [
+            f"{run_dir}\\{GUEST_UFO_AGENTS_CONFIG_REL.replace('/', '\\')}",
+            f"{run_dir}\\{GUEST_GALAXY_AGENT_CONFIG_REL.replace('/', '\\')}",
+        ]
+        if llm_proxy is not None
+        else []
+    )
+    proxy_configs_attempted = False
 
     with McpSseClient(
         endpoint.sse_url,
@@ -1314,7 +1811,7 @@ def run_vm_test_suites(
                 "venv_status": "skipped",
                 "python": effective_vm_python,
             }
-            if not skip_venv_setup:
+            if not skip_venv_setup and planned_commands:
                 print(
                     f"[ufo-vm-tests] Ensuring isolated VM venv at {vm_venv}...",
                     flush=True,
@@ -1336,7 +1833,9 @@ def run_vm_test_suites(
                 )
 
             helper_python = (
-                effective_vm_python if skip_venv_setup else vm_bootstrap_python
+                effective_vm_python
+                if (skip_venv_setup and planned_commands)
+                else vm_bootstrap_python
             )
 
             print(
@@ -1363,6 +1862,42 @@ def run_vm_test_suites(
                 timeout=60.0,
             )
 
+            if llm_proxy is not None:
+                print(
+                    f"[ufo-vm-tests] Writing temporary guest-only agent configs inside {run_dir}...",
+                    flush=True,
+                )
+                proxy_configs_attempted = True
+                write_guest_proxy_configs(
+                    client,
+                    run_dir=run_dir,
+                    proxy=llm_proxy,
+                    timeout=max(30.0, connect_timeout),
+                )
+
+                if llm_proxy_check:
+                    print(
+                        f"[ufo-vm-tests] Verifying in-VM reachability of {llm_proxy.models_url}...",
+                        flush=True,
+                    )
+                    proxy_check_python = (
+                        effective_vm_python if planned_commands else helper_python
+                    )
+                    proxy_check_result = verify_remote_llm_proxy(
+                        client,
+                        run_dir=run_dir,
+                        proxy=llm_proxy,
+                        python_exe=proxy_check_python,
+                        api_key=endpoint.api_key,
+                        timeout=max(15.0, connect_timeout),
+                    )
+                    print(
+                        f"[ufo-vm-tests] LLM proxy check OK: http={proxy_check_result.get('http_status')} "
+                        f"models={proxy_check_result.get('model_count')} "
+                        f"configured_model_available={proxy_check_result.get('configured_model_available')}",
+                        flush=True,
+                    )
+
             failed_suites: list[str] = []
             for item in planned_commands:
                 suite_name = item["suite"]
@@ -1385,8 +1920,8 @@ def run_vm_test_suites(
                     timeout=pytest_timeout + 30.0,
                 )
                 exec_payload = extract_tool_json(exec_res, "uxer_manage")
-                stdout = exec_payload.get("stdout") or ""
-                stderr = exec_payload.get("stderr") or ""
+                stdout = redact_secret(exec_payload.get("stdout") or "", proxy_token)
+                stderr = redact_secret(exec_payload.get("stderr") or "", proxy_token)
                 if stdout:
                     print(stdout, flush=True)
                 if stderr:
@@ -1424,10 +1959,16 @@ def run_vm_test_suites(
                     + ", ".join(failed_suites)
                 )
 
-            print(
-                f"[ufo-vm-tests] ALL {len(suite_results)} SUITE(S) PASSED ({elapsed:.1f}s)",
-                flush=True,
-            )
+            if suite_results:
+                print(
+                    f"[ufo-vm-tests] ALL {len(suite_results)} SUITE(S) PASSED ({elapsed:.1f}s)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[ufo-vm-tests] LLM PROXY CHECK PASSED ({elapsed:.1f}s)",
+                    flush=True,
+                )
             return {
                 "status": "ok",
                 "vm": endpoint.vm_name,
@@ -1435,13 +1976,25 @@ def run_vm_test_suites(
                 "source": endpoint.source,
                 "elapsed_seconds": elapsed,
                 "venv": venv_info,
+                "llm_proxy_check": proxy_check_result,
                 "suites": suite_results,
             }
         finally:
-            if not keep_remote:
-                cleanup_python = (
-                    effective_vm_python if skip_venv_setup else vm_bootstrap_python
+            cleanup_python = (
+                effective_vm_python
+                if (skip_venv_setup and planned_commands)
+                else vm_bootstrap_python
+            )
+            # Always delete temporary guest-only proxy configs (even with --keep-remote
+            # or after a partial write failure) so bearer tokens never persist in the VM.
+            if proxy_configs_attempted and planned_guest_proxy_paths:
+                cleanup_guest_proxy_configs(
+                    client,
+                    planned_guest_proxy_paths,
+                    python_exe=cleanup_python,
+                    api_key=endpoint.api_key,
                 )
+            if not keep_remote:
                 cleanup_remote_paths(
                     client,
                     run_dir,
@@ -1571,12 +2124,44 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=240.0,
         help="Timeout in seconds per remote pytest suite invocation (default: 240).",
     )
+    parser.add_argument(
+        "--llm-proxy-url",
+        default=None,
+        help=(
+            "Opt-in host-side OpenAI-compatible CloudGPT proxy base URL reachable from inTest "
+            "(or set UFO_LLM_PROXY_URL, e.g. http://172.23.96.1:5084/api/llm-proxy/v1). "
+            "Omitted by default so Stage 6 runs remain strictly offline and zero-secret."
+        ),
+    )
+    parser.add_argument(
+        "--llm-proxy-token-env",
+        default=DEFAULT_LLM_PROXY_TOKEN_ENV,
+        help=(
+            "Host environment variable holding the bearer token for --llm-proxy-url "
+            f"(default: {DEFAULT_LLM_PROXY_TOKEN_ENV}). Never pass raw tokens on the CLI."
+        ),
+    )
+    parser.add_argument(
+        "--llm-model",
+        default=DEFAULT_LLM_MODEL,
+        help=f"Model name written to temporary guest-only agent configs when --llm-proxy-url is set (default: {DEFAULT_LLM_MODEL}).",
+    )
+    parser.add_argument(
+        "--llm-proxy-check",
+        action="store_true",
+        help=(
+            "Opt-in check verifying that inTest can reach <llm-proxy-url>/models with the bearer "
+            "token using temporary guest-only config/ufo/agents.yaml and config/galaxy/agent.yaml "
+            "(cleaned up on exit). When passed without --suite or --paths, runs only the proxy check."
+        ),
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    llm_proxy: LlmProxyConfig | None = None
 
     try:
         endpoint = resolve_vm_endpoint(
@@ -1584,7 +2169,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             cli_url=args.url,
             vm_root=args.vm_root,
         )
-        suite_plan = resolve_suite_plan(suite=args.suite, paths=args.paths)
+        llm_proxy = resolve_llm_proxy_config(
+            cli_proxy_url=args.llm_proxy_url,
+            token_env=args.llm_proxy_token_env,
+            model=args.llm_model,
+            require_proxy=args.llm_proxy_check,
+        )
+        suite_plan = resolve_suite_plan(
+            suite=args.suite,
+            paths=args.paths,
+            llm_proxy_check=args.llm_proxy_check,
+        )
         pip_index_url = args.pip_index_url or os.environ.get("UFO_VM_PIP_INDEX_URL")
         pip_extra_index_url = (
             args.pip_extra_index_url or os.environ.get("UFO_VM_PIP_EXTRA_INDEX_URL")
@@ -1607,9 +2202,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             recreate_venv=args.recreate_venv,
             keep_remote=args.keep_remote,
             dry_run=args.dry_run,
+            llm_proxy=llm_proxy,
+            llm_proxy_check=args.llm_proxy_check,
         )
     except (VmTestRunnerError, ValueError) as exc:
-        print(f"[ufo-vm-tests] ERROR: {exc}", file=sys.stderr, flush=True)
+        msg = redact_secret(str(exc), llm_proxy.token if llm_proxy is not None else None)
+        print(f"[ufo-vm-tests] ERROR: {msg}", file=sys.stderr, flush=True)
         return 1
     except KeyboardInterrupt:
         print("[ufo-vm-tests] Interrupted.", file=sys.stderr, flush=True)

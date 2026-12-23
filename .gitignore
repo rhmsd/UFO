@@ -32,6 +32,7 @@ vectordb/demonstration/*
 # Ignore the data files and scripts
 tasks/*
 scripts/*
+!scripts/run-vm-tests.py
 backup/*
 node_modules/*
 

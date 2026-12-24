@@ -10,9 +10,13 @@ metadata:
     with Agent Interaction Protocol (AIP), MCP device servers, and React Galaxy WebUI.
   defaultBranch: main
   targetOs: Windows
+  languages:
+    - python
+    - typescript
   projectTypes:
     - Console
     - Web
+    - DesktopGui
   workflowPreset: ufo-feature-slice
   bugfixWorkflowPreset: ufo-bugfix
 
@@ -53,6 +57,7 @@ stage6:
     - "galaxy/**"
     - "ufo/**"
     - "tests/**"
+    - "scripts/**"
     - "documents/docs/**"
     - ".factory/skills/**"
   protectedPaths:
@@ -65,6 +70,14 @@ stage6:
     - ufo/config/config.yaml
     - ufo/config/config_llm.yaml
     - "vectordb/**"
+  workerRouting:
+    preferredHosts:
+      - LocalWindows
+    requiredCapabilities:
+      - windows
+      - python
+      - ufo-vm
+    compilePoolSeparate: true
   bootstrapCommands:
     - id: webui-npm-ci
       phase: Bootstrap
@@ -93,78 +106,62 @@ stage6:
         - config
         - galaxy
         - ufo
+        - scripts
       workingDirectory: "."
       required: true
       timeoutSeconds: 120
-      description: Compile all Python modules under aip, config, galaxy, and ufo to catch syntax errors offline.
+      description: Compile all Python modules under aip, config, galaxy, ufo, and scripts on the host to catch syntax errors offline.
     - id: pytest-security-ws
       phase: Verify
       executable: python
       arguments:
-        - "-m"
-        - pytest
-        - "-p"
-        - "no:cacheprovider"
-        - "-q"
-        - tests/security
+        - scripts/run-vm-tests.py
+        - "--vm"
+        - inTest
+        - "--suite"
+        - security-ws
       workingDirectory: "."
       required: true
-      timeoutSeconds: 180
-      description: Run isolated WebSocket role/identity, session ownership, task-name traversal, and Mobile MCP auth regression tests.
+      timeoutSeconds: 420
+      description: Run isolated WebSocket role/identity, session ownership, task-name traversal, and Mobile MCP auth regression tests inside the inTest VM.
     - id: pytest-security-core
       phase: Verify
       executable: python
       arguments:
-        - "-m"
-        - pytest
-        - "-p"
-        - "no:cacheprovider"
-        - "-q"
-        - tests/test_server_url_ssrf.py
-        - tests/test_url_security.py
-        - tests/test_prompt_sanitizer.py
-        - tests/test_cli_mcp_server_security.py
-        - tests/test_linux_mcp_command_policy.py
-        - tests/test_save_path_validation.py
-        - tests/test_shell_client_path_validation.py
-        - tests/test_app_agent_confirmation.py
+        - scripts/run-vm-tests.py
+        - "--vm"
+        - inTest
+        - "--suite"
+        - security-core
       workingDirectory: "."
       required: true
-      timeoutSeconds: 180
-      description: Run offline SSRF, prompt-sanitizer, MCP command/path validation, and AppAgent CONFIRM-gate regression tests.
+      timeoutSeconds: 420
+      description: Run offline SSRF, prompt-sanitizer, MCP command/path validation, and AppAgent CONFIRM-gate regression tests inside the inTest VM.
     - id: pytest-aip
       phase: Verify
       executable: python
       arguments:
-        - "-m"
-        - pytest
-        - "-p"
-        - "no:cacheprovider"
-        - "-q"
-        - tests/aip
+        - scripts/run-vm-tests.py
+        - "--vm"
+        - inTest
+        - "--suite"
+        - aip
       workingDirectory: "."
       runWhenChanged:
         - "aip/**"
         - "tests/aip/**"
       required: true
-      timeoutSeconds: 180
-      description: Run offline Agent Interaction Protocol (AIP) transport, protocol, resilience, endpoint, and binary transfer tests.
+      timeoutSeconds: 300
+      description: Run offline Agent Interaction Protocol (AIP) transport, protocol, resilience, endpoint, and binary transfer tests inside the inTest VM.
     - id: pytest-unit
       phase: Verify
       executable: python
       arguments:
-        - "-m"
-        - pytest
-        - "-p"
-        - "no:cacheprovider"
-        - "-q"
-        - tests/unit/test_constellation_aip_migration.py
-        - tests/unit/galaxy/session/test_observer_modular_structure.py
-        - tests/unit/schema/test_automatic_id_assignment.py
-        - tests/unit/schema/test_list_dict_compatibility.py
-        - tests/unit/schema/test_optional_fields.py
-        - tests/config/test_migration.py
-        - tests/config/test_validation.py
+        - scripts/run-vm-tests.py
+        - "--vm"
+        - inTest
+        - "--suite"
+        - unit
       workingDirectory: "."
       runWhenChanged:
         - "galaxy/**"
@@ -173,25 +170,24 @@ stage6:
         - "tests/unit/**"
         - "tests/config/**"
       required: true
-      timeoutSeconds: 180
-      description: Run verified deterministic offline unit and configuration migration/validation tests.
+      timeoutSeconds: 300
+      description: Run verified deterministic offline unit and configuration migration/validation tests inside the inTest VM.
     - id: pytest-webui
       phase: Verify
       executable: python
       arguments:
-        - "-m"
-        - pytest
-        - "-p"
-        - "no:cacheprovider"
-        - "-q"
-        - tests/galaxy/webui/test_server_credentials.py
+        - scripts/run-vm-tests.py
+        - "--vm"
+        - inTest
+        - "--suite"
+        - webui
       workingDirectory: "."
       runWhenChanged:
         - "galaxy/webui/**"
         - "tests/galaxy/webui/**"
       required: true
-      timeoutSeconds: 120
-      description: Run offline Galaxy WebUI API key provisioning, authentication, and non-disclosure tests.
+      timeoutSeconds: 240
+      description: Run offline Galaxy WebUI API key provisioning, authentication, and non-disclosure tests inside the inTest VM.
     - id: webui-typecheck
       phase: BuildFrontend
       executable: node
@@ -214,5 +210,6 @@ guardrails:
   - Evaluate safe_guard and run the CONFIRM gate (interactor.sensitive_step_asker) before dispatching any sensitive AppAgent or operator command to command_dispatcher.execute_commands.
   - Never print, log, embed in HTML or frontend VITE_ variables, or commit secrets, tokens, or API keys (including GALAXY_WEBUI_API_KEY, UFO_MCP_API_KEY, LLM keys, and ignored config/*/agents.yaml, config/*/agent.yaml, or ufo/config/config*.yaml files).
   - Keep Stage 6 validation strictly offline and zero-secret (allowLivePaidChecks=false); never rely on live LLM credentials, network calls, or interactive Windows GUI windows, and isolate module stubs in unit/security tests so sys.modules overrides do not pollute full-import suites.
+  - Execute all UFO Python pytest suites inside the inTest Hyper-V VM via scripts/run-vm-tests.py (isolated C:\SF\ufo-venv); never install UFO Python packages onto the host machine.
   - Never overwrite git-tracked galaxy/webui/frontend/dist files during automated checks or modify protectedPaths without explicit human approval; always run pytest with -p no:cacheprovider so worktrees remain clean.
   - Write concise, STE-inspired documentation and skills using short sentences, active voice, exact repository paths, and verified commands.
